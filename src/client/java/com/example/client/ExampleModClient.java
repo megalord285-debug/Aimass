@@ -19,14 +19,17 @@ import java.util.List;
 
 public class ExampleModClient implements ClientModInitializer {
 
-    private static final double RANGE = 3.2;
-    private static final float FOV = 160f;
-    private static final float ROTATION_SPEED = 1500f; // degrees per second
+    private static final double RANGE = 3.1;
+    private static final double KEEP_RANGE = 3.6;      // lock is kept a bit beyond RANGE
+    private static final float FOV = 120f;             // full angle, like Wurst (60 degrees each side)
+    private static final float ROTATION_SPEED = 1200f; // max degrees per second
+    private static final float SMOOTHING = 0.30f;      // lower = softer/slower approach
     private static final boolean TARGET_PLAYERS = true;
     private static final boolean TARGET_MOBS = true;
 
     private static boolean enabled = false;
     private static KeyMapping toggleKey;
+    private static LivingEntity locked = null;
 
     @Override
     public void onInitializeClient() {
@@ -49,15 +52,54 @@ public class ExampleModClient implements ClientModInitializer {
     private void onTick(Minecraft mc) {
         while (toggleKey.consumeClick()) {
             enabled = !enabled; // silent toggle
+            locked = null;
         }
 
-        if (!enabled || mc.player == null || mc.level == null) return;
+        if (!enabled || mc.player == null || mc.level == null) {
+            locked = null;
+            return;
+        }
         if (mc.screen != null) return;
 
         Player self = mc.player;
         Vec3 eyes = self.getEyePosition();
 
-        Vec3 bestCenter = null;
+        // keep the current lock while it is still valid
+        if (locked != null && !stillValid(self, locked, eyes)) {
+            locked = null;
+        }
+
+        // otherwise pick the target closest to the crosshair, in front only
+        if (locked == null) {
+            locked = findTarget(mc, self, eyes);
+        }
+        if (locked == null) return;
+
+        Vec3 center = locked.getBoundingBox().getCenter();
+        float[] rot = rotationTo(eyes, center);
+
+        float dYaw = Mth.wrapDegrees(rot[0] - self.getYRot());
+        float dPitch = rot[1] - self.getXRot();
+
+        // soft approach: part of the remaining angle each tick, capped by the max speed
+        float maxStep = ROTATION_SPEED / 20f;
+        float stepYaw = Mth.clamp(dYaw * SMOOTHING, -maxStep, maxStep);
+        float stepPitch = Mth.clamp(dPitch * SMOOTHING, -maxStep, maxStep);
+
+        self.setYRot(self.getYRot() + stepYaw);
+        self.setXRot(Mth.clamp(self.getXRot() + stepPitch, -90f, 90f));
+    }
+
+    private boolean stillValid(Player self, LivingEntity t, Vec3 eyes) {
+        if (t.isRemoved() || !t.isAlive() || t.isSpectator() || t.isInvisible()) return false;
+        AABB box = t.getBoundingBox();
+        if (distanceToBox(box, eyes) > KEEP_RANGE) return false;
+        if (!self.hasLineOfSight(t)) return false;
+        return angleToLook(self, eyes, box.getCenter()) <= FOV / 2f;
+    }
+
+    private LivingEntity findTarget(Minecraft mc, Player self, Vec3 eyes) {
+        LivingEntity best = null;
         float bestAngle = Float.MAX_VALUE;
 
         AABB area = self.getBoundingBox().inflate(RANGE + 1.0);
@@ -71,38 +113,26 @@ public class ExampleModClient implements ClientModInitializer {
             if (!(e instanceof Player) && !TARGET_MOBS) continue;
 
             AABB box = e.getBoundingBox();
-
-            // range: distance from eyes to the closest point of the hitbox
             if (distanceToBox(box, eyes) > RANGE) continue;
             if (!self.hasLineOfSight(e)) continue;
 
-            // aim: exact center of the hitbox
-            Vec3 center = box.getCenter();
-
-            float[] rot = rotationTo(eyes, center);
-            float diffYaw = Math.abs(Mth.wrapDegrees(rot[0] - self.getYRot()));
-            float diffPitch = Math.abs(rot[1] - self.getXRot());
-            float angle = (float) Math.sqrt(diffYaw * diffYaw + diffPitch * diffPitch);
-
-            if (angle > FOV) continue;
+            float angle = angleToLook(self, eyes, box.getCenter());
+            if (angle > FOV / 2f) continue; // only what is in front of you
             if (angle < bestAngle) {
                 bestAngle = angle;
-                bestCenter = center;
+                best = living;
             }
         }
+        return best;
+    }
 
-        if (bestCenter == null) return;
-
-        float[] rot = rotationTo(eyes, bestCenter);
-        float dYaw = Mth.wrapDegrees(rot[0] - self.getYRot());
-        float dPitch = rot[1] - self.getXRot();
-
-        float maxStep = ROTATION_SPEED / 20f;
-        float stepYaw = Mth.clamp(dYaw, -maxStep, maxStep);
-        float stepPitch = Mth.clamp(dPitch, -maxStep, maxStep);
-
-        self.setYRot(self.getYRot() + stepYaw);
-        self.setXRot(Mth.clamp(self.getXRot() + stepPitch, -90f, 90f));
+    // real angle between your look direction and the direction to the point
+    private static float angleToLook(Player self, Vec3 eyes, Vec3 point) {
+        Vec3 dir = point.subtract(eyes);
+        if (dir.lengthSqr() < 1.0E-6) return 0f;
+        dir = dir.normalize();
+        double dot = Mth.clamp(self.getLookAngle().dot(dir), -1.0, 1.0);
+        return (float) Math.toDegrees(Math.acos(dot));
     }
 
     private static double distanceToBox(AABB box, Vec3 p) {
@@ -124,4 +154,4 @@ public class ExampleModClient implements ClientModInitializer {
         float pitch = (float) -Math.toDegrees(Math.atan2(dy, horiz));
         return new float[]{yaw, pitch};
     }
-			}
+}
